@@ -2,7 +2,7 @@
 
 OCPI 2.2.1 eMSP server for the **EV_PNC** platform (`ROA` Squad, Apache-2.0).
 
-Built on **Java 26 + Spring Boot 4.1.2** with Spring MVC `RouterFunction<ServerResponse>`, virtual threads (`ADR-0012`), Flyway-managed PostgreSQL schema (`V1__init_ocpi_emsp_schema.sql`), and a JDBC Transactional Outbox (`RoamingOutboxBus`, `ADR-0010` / `ADR-0011`).
+Built on **Java 26 + Spring Boot 4.1.2** (Gradle `9.8.2`, zero Kotlin per `ADR-0012 rev 0.4`) with Spring MVC `RouterFunction<ServerResponse>`, virtual threads (`ADR-0012`), Flyway-managed PostgreSQL schema (`V1__init_ocpi_emsp_schema.sql`), and a JDBC Transactional Outbox (`RoamingOutboxBus`, `ADR-0010` / `ADR-0011`).
 
 ## Architecture & Modules (`com.evpnc.ocpi.emsp`)
 
@@ -40,3 +40,4 @@ Built on **Java 26 + Spring Boot 4.1.2** with Spring MVC `RouterFunction<ServerR
 
 - Uses PostgreSQL in production (`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`) and H2 `MODE=PostgreSQL` for local/CI verification with Flyway migrations.
 - Checkstyle (`config/checkstyle/checkstyle.xml`) runs with `maxWarnings = 0`.
+- Apache-2.0 licensed (`LICENSE`).

@@ -3,7 +3,6 @@ package com.evpnc.ocpi.emsp.outbound;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
-import static org.springframework.test.web.client.match.MockRestRequestMatchers.headerExists;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
@@ -16,6 +15,7 @@ import com.evpnc.ocpi.emsp.shared.OcpiEmspProperties;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.retry.RetryRegistry;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -26,6 +26,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -63,7 +64,8 @@ class RestClientCpoOutboundAdapterTest {
                 .andExpect(header(HttpHeaders.AUTHORIZATION, EXPECTED_AUTH_HEADER))
                 .andExpect(header(CorrelationContext.HEADER_CORRELATION_ID, "corr-cmd-1"))
                 .andExpect(header(CorrelationContext.HEADER_TRACEPARENT, TRACEPARENT))
-                .andExpect(headerExists(CorrelationContext.HEADER_REQUEST_ID))
+                .andExpect(request -> assertThat(
+                        request.getHeaders().getFirst(CorrelationContext.HEADER_REQUEST_ID)).isNotBlank())
                 .andExpect(jsonPath("$.response_url").value(startReq.responseUrl()))
                 .andExpect(jsonPath("$.location_id").value("loc-10"))
                 .andExpect(jsonPath("$.evse_uid").value("evse-10"))
@@ -82,6 +84,8 @@ class RestClientCpoOutboundAdapterTest {
                 target, startReq, "corr-cmd-1", TRACEPARENT);
         assertThat(startResp.result()).isEqualTo("ACCEPTED");
         assertThat(startResp.timeout()).isEqualTo(30);
+        server.verify();
+        server.reset();
 
         OutboundOcpiDtos.StopSessionRequest stopReq = new OutboundOcpiDtos.StopSessionRequest(
                 "https://ocpi.evpnc.example/ocpi/2.2.1/commands/STOP_SESSION/cmd_2",
@@ -89,6 +93,10 @@ class RestClientCpoOutboundAdapterTest {
         server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(header(HttpHeaders.AUTHORIZATION, EXPECTED_AUTH_HEADER))
+                .andExpect(request -> assertThat(
+                        request.getHeaders().getFirst(CorrelationContext.HEADER_CORRELATION_ID)).isNotBlank())
+                .andExpect(request -> assertThat(
+                        request.getHeaders().getFirst(CorrelationContext.HEADER_TRACEPARENT)).startsWith("00-"))
                 .andExpect(jsonPath("$.session_id").value("ses-99"))
                 .andRespond(withSuccess("""
                         {
@@ -100,7 +108,7 @@ class RestClientCpoOutboundAdapterTest {
                         """, MediaType.APPLICATION_JSON));
 
         OutboundOcpiDtos.CommandResponseDto stopResp = adapter.dispatchStopSession(
-                target, stopReq, "corr-cmd-2", TRACEPARENT);
+                target, stopReq, " ", null);
         assertThat(stopResp.result()).isEqualTo("ACCEPTED");
         server.verify();
     }
@@ -137,6 +145,8 @@ class RestClientCpoOutboundAdapterTest {
         assertThat(putResult.method()).isEqualTo("PUT");
         assertThat(putResult.ocpiStatusCode()).isEqualTo(1000);
         assertThat(putResult.tokenUid()).isEqualTo("rfid-77");
+        server.verify();
+        server.reset();
 
         OutboundOcpiDtos.TokenPatchRequest patch = new OutboundOcpiDtos.TokenPatchRequest(
                 false, "NEVER", now.plusSeconds(60));
@@ -161,7 +171,7 @@ class RestClientCpoOutboundAdapterTest {
     }
 
     @Test
-    void retriesTransient5xxAndRecoversWithoutTrippingCircuitBreaker() {
+    void retriesTransient5xx429AndTransportErrorsWithoutTrippingCircuitBreaker() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         OcpiEmspProperties.OutboundConfig cfg = fastConfig(3, 5, 5);
@@ -181,6 +191,9 @@ class RestClientCpoOutboundAdapterTest {
                 .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
         server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
                 .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andExpect(method(HttpMethod.POST))
                 .andRespond(withSuccess("""
                         {
                           "data": {"result": "ACCEPTED", "timeout": 10},
@@ -195,6 +208,26 @@ class RestClientCpoOutboundAdapterTest {
         assertThat(response.result()).isEqualTo("ACCEPTED");
         assertThat(cbRegistry.circuitBreaker(RestClientCpoOutboundAdapter.instanceName("cpo-flaky")).getState())
                 .isEqualTo(CircuitBreaker.State.CLOSED);
+        server.verify();
+        server.reset();
+
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(request -> {
+                    throw new IOException("Connection reset");
+                });
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("""
+                        {
+                          "data": {"result": "ACCEPTED", "timeout": 10},
+                          "status_code": 1000,
+                          "status_message": "Recovered",
+                          "timestamp": "2026-12-03T10:16:00Z"
+                        }
+                        """, MediaType.APPLICATION_JSON));
+
+        OutboundOcpiDtos.CommandResponseDto recovered = adapter.dispatchStopSession(
+                target, stopReq, "corr-io", TRACEPARENT);
+        assertThat(recovered.result()).isEqualTo("ACCEPTED");
         server.verify();
     }
 
@@ -226,6 +259,8 @@ class RestClientCpoOutboundAdapterTest {
                 .isInstanceOf(OutboundCpoException.class)
                 .satisfies(ex -> {
                     OutboundCpoException cpoEx = (OutboundCpoException) ex;
+                    assertThat(cpoEx.getPartnerId()).isEqualTo("cpo-4xx");
+                    assertThat(cpoEx.getOperation()).isEqualTo("COMMAND_STOP_SESSION");
                     assertThat(cpoEx.getHttpStatus()).isEqualTo(400);
                     assertThat(cpoEx.getOcpiStatusCode()).isEqualTo(2001);
                     assertThat(cpoEx.isRetryable()).isFalse();
@@ -236,6 +271,140 @@ class RestClientCpoOutboundAdapterTest {
         assertThat(cb.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
         assertThat(cb.getMetrics().getNumberOfFailedCalls()).isZero();
         server.verify();
+        server.reset();
+
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withStatus(HttpStatus.UNAUTHORIZED).body("not-json"));
+
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "corr-401", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .satisfies(ex -> {
+                    OutboundCpoException cpoEx = (OutboundCpoException) ex;
+                    assertThat(cpoEx.getHttpStatus()).isEqualTo(401);
+                    assertThat(cpoEx.getOcpiStatusCode()).isZero();
+                    assertThat(cpoEx.isRetryable()).isFalse();
+                });
+        server.verify();
+    }
+
+    @Test
+    void handlesOcpiProtocolErrorsAndRetriesOnlyServerErrors() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        RestClientCpoOutboundAdapter adapter = newAdapter(builder.build(), fastConfig(2, 5, 5));
+
+        CpoEndpointTarget target = CpoEndpointTarget.of(
+                "cpo-proto", "https://cpo.example/ocpi/2.2.1", TEST_CPO_TOKEN);
+        OutboundOcpiDtos.StopSessionRequest stopReq = new OutboundOcpiDtos.StopSessionRequest(
+                "https://ocpi.evpnc.example/ocpi/2.2.1/commands/STOP_SESSION/cmd_proto",
+                "ses-proto");
+
+        // OCPI 3000 server error is retried and recovers
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("""
+                        {"status_code":3000,"status_message":"Temporary server error"}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("""
+                        {"data":{"result":"ACCEPTED"},"status_code":1000}
+                        """, MediaType.APPLICATION_JSON));
+        assertThat(adapter.dispatchStopSession(target, stopReq, "c1", TRACEPARENT).result()).isEqualTo("ACCEPTED");
+        server.verify();
+        server.reset();
+
+        // OCPI 2001 client error is non-retryable
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("""
+                        {"status_code":2001,"status_message":""}
+                        """, MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c2", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .satisfies(ex -> {
+                    OutboundCpoException cpoEx = (OutboundCpoException) ex;
+                    assertThat(cpoEx.getOcpiStatusCode()).isEqualTo(2001);
+                    assertThat(cpoEx.isRetryable()).isFalse();
+                });
+        server.verify();
+        server.reset();
+
+        // Empty body is retryable protocol error (fails after 2 attempts)
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("", MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c3", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .satisfies(ex -> assertThat(((OutboundCpoException) ex).isRetryable()).isTrue());
+        server.verify();
+        server.reset();
+
+        // Unparseable JSON body is non-retryable
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("{broken", MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c4", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .hasMessageContaining("Unparseable");
+        server.verify();
+        server.reset();
+
+        // Missing status_code is non-retryable
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("{\"data\":{}}", MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c5", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .hasMessageContaining("Missing status_code");
+        server.verify();
+        server.reset();
+
+        // Missing data payload on command response
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("{\"status_code\":1000}", MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c6", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .hasMessageContaining("missing data payload");
+        server.verify();
+        server.reset();
+
+        // Missing result field on command response
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("{\"status_code\":1000,\"data\":{\"timeout\":10}}",
+                        MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c7", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .hasMessageContaining("missing result field");
+        server.verify();
+        server.reset();
+
+        // Unparseable data payload on command response
+        server.expect(requestTo("https://cpo.example/ocpi/2.2.1/commands/STOP_SESSION"))
+                .andRespond(withSuccess("{\"status_code\":1000,\"data\":\"not-an-object\"}",
+                        MediaType.APPLICATION_JSON));
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c8", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .hasMessageContaining("Unparseable CPO command response");
+        server.verify();
+    }
+
+    @Test
+    void wrapsGenericRestClientExceptionAsRetryableTransportFailure() {
+        RestClient failingClient = RestClient.builder()
+                .requestFactory((uri, httpMethod) -> {
+                    throw new RestClientException("Simulated client error");
+                })
+                .build();
+        RestClientCpoOutboundAdapter adapter = newAdapter(failingClient, fastConfig(1, 5, 5));
+        CpoEndpointTarget target = CpoEndpointTarget.of(
+                "cpo-rce", "https://cpo.example/ocpi/2.2.1", TEST_CPO_TOKEN);
+        OutboundOcpiDtos.StopSessionRequest stopReq = new OutboundOcpiDtos.StopSessionRequest(
+                "https://ocpi.evpnc.example/ocpi/2.2.1/commands/STOP_SESSION/cmd_rce", "ses-rce");
+
+        assertThatThrownBy(() -> adapter.dispatchStopSession(target, stopReq, "c-rce", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .satisfies(ex -> {
+                    OutboundCpoException cpoEx = (OutboundCpoException) ex;
+                    assertThat(cpoEx.isRetryable()).isTrue();
+                    assertThat(cpoEx.getHttpStatus()).isZero();
+                });
     }
 
     @Test
@@ -292,12 +461,42 @@ class RestClientCpoOutboundAdapterTest {
     }
 
     @Test
-    void redactsTokenInEndpointTargetToString() {
-        CpoEndpointTarget target = CpoEndpointTarget.of(
-                "cpo-sec", "https://cpo.example/ocpi/2.2.1/", "sensitive-cpo-token-value");
-        assertThat(target.baseUrl()).isEqualTo("https://cpo.example/ocpi/2.2.1");
-        assertThat(target.toString()).contains("REDACTED");
-        assertThat(target.toString()).doesNotContain("sensitive-cpo-token-value");
+    void validatesEndpointTargetTokenArgumentsAndPropertiesDefaults() {
+        CpoEndpointTarget encodedTarget = CpoEndpointTarget.of(
+                "cpo-sec", "https://cpo.example/ocpi/2.2.1/", "cpo-tok-val");
+        assertThat(encodedTarget.baseUrl()).isEqualTo("https://cpo.example/ocpi/2.2.1");
+        assertThat(encodedTarget.toString()).contains("REDACTED");
+        assertThat(encodedTarget.toString()).doesNotContain("cpo-tok-val");
+
+        CpoEndpointTarget rawTarget = new CpoEndpointTarget(
+                "cpo-raw", "https://cpo.example/ocpi/2.2.1", "raw-tok", false);
+        assertThat(rawTarget.authorizationHeaderValue()).isEqualTo("Token raw-tok");
+
+        assertThatThrownBy(() -> CpoEndpointTarget.of(" ", "https://cpo.example", "tok"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CpoEndpointTarget.of("p", " ", "tok"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CpoEndpointTarget.of("p", "///", "tok"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CpoEndpointTarget.of("p", "https://cpo.example", " "))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        RestClientCpoOutboundAdapter adapter = newAdapter(RestClient.builder().build(), fastConfig(1, 2, 2));
+        TokenDto blankUidToken = new TokenDto(
+                "TR", "EVP", " ", "RFID", "C1", null, "EV_PNC", true, "ALLOWED", "tr", Instant.now());
+        assertThatThrownBy(() -> adapter.pushTokenPut(encodedTarget, blankUidToken, "c", TRACEPARENT))
+                .isInstanceOf(IllegalArgumentException.class);
+        OutboundOcpiDtos.TokenPatchRequest patch = new OutboundOcpiDtos.TokenPatchRequest(
+                false, "NEVER", Instant.now());
+        assertThatThrownBy(() -> adapter.pushTokenPatch(encodedTarget, " ", "EVP", "u1", patch, "c", TRACEPARENT))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        OcpiEmspProperties defaulted = new OcpiEmspProperties(null, null, null);
+        assertThat(defaulted.outbound().connectTimeoutMs()).isEqualTo(3000L);
+        OcpiEmspProperties.OutboundConfig normalized = new OcpiEmspProperties.OutboundConfig(
+                0L, 0L, 0, 0L, 0, 0, 150.0f, 0L, 0);
+        assertThat(normalized).isEqualTo(OcpiEmspProperties.OutboundConfig.defaults());
+        assertThat(CpoOutboundConfiguration.isRetryableFailure(new IllegalStateException("other"))).isFalse();
     }
 
     private RestClientCpoOutboundAdapter newAdapter(

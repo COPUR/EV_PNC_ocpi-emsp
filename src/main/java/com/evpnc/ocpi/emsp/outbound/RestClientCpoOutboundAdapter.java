@@ -176,8 +176,19 @@ public class RestClientCpoOutboundAdapter implements CpoOutboundPort {
                         "CPO command response missing data payload",
                         false);
             }
-            OutboundOcpiDtos.CommandResponseDto response = objectMapper.treeToValue(
-                    data, OutboundOcpiDtos.CommandResponseDto.class);
+            OutboundOcpiDtos.CommandResponseDto response;
+            try {
+                response = objectMapper.treeToValue(
+                        data, OutboundOcpiDtos.CommandResponseDto.class);
+            } catch (RuntimeException ex) {
+                throw OutboundCpoException.protocolError(
+                        target.partnerId(),
+                        operation,
+                        envelope.httpStatus(),
+                        envelope.statusCode(),
+                        "Unparseable CPO command response data payload",
+                        false);
+            }
             if (response == null || response.result() == null || response.result().isBlank()) {
                 throw OutboundCpoException.protocolError(
                         target.partnerId(),

@@ -8,11 +8,17 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.evpnc.ocpi.emsp.consent.ConsentPurpose;
+import com.evpnc.ocpi.emsp.modules.authorize.AuthorizeDtos;
+import com.evpnc.ocpi.emsp.modules.commands.CommandDtos;
+import com.evpnc.ocpi.emsp.modules.commands.CommandService;
 import com.evpnc.ocpi.emsp.modules.credentials.CredentialsService;
 import com.evpnc.ocpi.emsp.modules.tokens.ConsentGrantSyncService;
 import com.evpnc.ocpi.emsp.modules.tokens.TokenDto;
 import com.evpnc.ocpi.emsp.modules.tokens.TokenService;
+import com.evpnc.ocpi.emsp.security.PartnerCredentialRepository;
+import com.evpnc.ocpi.emsp.shared.OcpiException;
 import com.evpnc.ocpi.emsp.support.OcpiTestFixtures;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -78,7 +84,10 @@ class CpoOutboundOrchestrationIntegrationTest {
                 throw OutboundCpoException.circuitOpen(target.partnerId(), "COMMAND_START_SESSION", null);
             }
             startRequests.add(request);
-            return new OutboundOcpiDtos.CommandResponseDto("ACCEPTED", 30, List.of());
+            return new OutboundOcpiDtos.CommandResponseDto(
+                    "ACCEPTED",
+                    30,
+                    List.of(new AuthorizeDtos.DisplayTextDto("en", "Accepted by CPO")));
         }
 
         @Override
@@ -130,10 +139,16 @@ class CpoOutboundOrchestrationIntegrationTest {
     private CredentialsService credentialsService;
 
     @Autowired
+    private PartnerCredentialRepository credentialRepository;
+
+    @Autowired
     private TokenService tokenService;
 
     @Autowired
     private ConsentGrantSyncService consentSyncService;
+
+    @Autowired
+    private CommandService commandService;
 
     @Autowired
     private CpoCommandDispatchService commandDispatchService;
@@ -146,6 +161,9 @@ class CpoOutboundOrchestrationIntegrationTest {
 
     @Autowired
     private RestClientCpoOutboundAdapter realAdapterBean;
+
+    @Autowired
+    private Clock clock;
 
     @BeforeEach
     void setUp() {
@@ -178,9 +196,17 @@ class CpoOutboundOrchestrationIntegrationTest {
                 target, rfidUid, "loc-42", "evse-42", "1", "pay_out_001", "corr-start", TRACEPARENT);
 
         assertThat(result.command().status()).isEqualTo("ACCEPTED");
+        assertThat(result.command().resultMessage()).isEqualTo("Accepted by CPO");
         assertThat(outboundStub.startRequests).hasSize(1);
         assertThat(outboundStub.startRequests.getFirst().responseUrl())
                 .endsWith("/ocpi/2.2.1/commands/START_SESSION/" + result.command().commandUid());
+
+        // Successful STOP_SESSION dispatch
+        CpoCommandDispatchService.CommandDispatchResult stopResult = commandDispatchService.dispatchStopSession(
+                target, "ses-42", "pay_out_001", "corr-stop-ok", TRACEPARENT);
+        assertThat(stopResult.command().status()).isEqualTo("ACCEPTED");
+        assertThat(stopResult.command().resultMessage()).isEqualTo("ACCEPTED");
+        assertThat(outboundStub.stopRequests).hasSize(1);
 
         // Async CPO callback arrives at the exact response_url path
         String callbackBody = objectMapper.writeValueAsString(Map.of(
@@ -193,8 +219,12 @@ class CpoOutboundOrchestrationIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("ACCEPTED"));
 
-        // When circuit breaker is open, STOP_SESSION marks command FAILED and propagates OutboundCpoException
+        // When circuit breaker is open, both START_SESSION and STOP_SESSION mark command FAILED and rethrow
         outboundStub.setFailWithCircuitOpen(true);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                target, rfidUid, "loc-42", "evse-42", "1", "pay_out_001", "corr-start-fail", TRACEPARENT))
+                .isInstanceOf(OutboundCpoException.class)
+                .satisfies(ex -> assertThat(((OutboundCpoException) ex).isCircuitOpen()).isTrue());
         assertThatThrownBy(() -> commandDispatchService.dispatchStopSession(
                 target, "ses-55", "pay_out_001", "corr-stop", TRACEPARENT))
                 .isInstanceOf(OutboundCpoException.class)
@@ -205,6 +235,66 @@ class CpoOutboundOrchestrationIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, OcpiTestFixtures.tokenHeader(tokenC)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.resultMessage").value("Session active"));
+
+        // CommandService.updateCommandStatus validation and 255-char message truncation
+        String longMessage = "x".repeat(300);
+        CommandDtos.CommandRecord truncated = commandService.updateCommandStatus(
+                result.command().commandUid(), "failed", longMessage);
+        assertThat(truncated.status()).isEqualTo("FAILED");
+        assertThat(truncated.resultMessage()).hasSize(255);
+        assertThatThrownBy(() -> commandService.updateCommandStatus(result.command().commandUid(), " ", "msg"))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandService.updateCommandStatus("cmd_missing", "FAILED", "msg"))
+                .isInstanceOf(OcpiException.class);
+    }
+
+    @Test
+    void validatesPartnerStateAndCommandInputsBeforeOutboundDispatch() throws Exception {
+        String tenantId = OcpiTestFixtures.uniqueId("tnt-val");
+        String activePartnerId = OcpiTestFixtures.uniqueId("cpo-val");
+        registerPartner(activePartnerId, tenantId, "TR", OcpiTestFixtures.uniquePartyId());
+
+        String pendingPartnerId = OcpiTestFixtures.uniqueId("cpo-pend");
+        OcpiTestFixtures.provisionPartnerTokenA(
+                credentialsService, pendingPartnerId, tenantId, "TR", OcpiTestFixtures.uniquePartyId());
+
+        String invalidTokenUid = OcpiTestFixtures.uniqueId("rfid-inv");
+        tokenService.upsertToken(
+                tenantId,
+                OcpiTestFixtures.uniqueId("drv-val"),
+                new TokenDto("TR", "EVP", invalidTokenUid, "RFID", "TREVP00222",
+                        "TR-222", "EV_PNC", false, "ALLOWED", "tr", Instant.now()),
+                "corr-inv",
+                TRACEPARENT);
+
+        CpoEndpointTarget activeTarget = CpoEndpointTarget.of(
+                activePartnerId, "https://cpo.example/ocpi/2.2.1", "cpo-tok");
+        CpoEndpointTarget pendingTarget = CpoEndpointTarget.of(
+                pendingPartnerId, "https://cpo.example/ocpi/2.2.1", "cpo-tok");
+        CpoEndpointTarget unknownTarget = CpoEndpointTarget.of(
+                "cpo-unknown-xyz", "https://cpo.example/ocpi/2.2.1", "cpo-tok");
+
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                unknownTarget, invalidTokenUid, "loc-1", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                pendingTarget, invalidTokenUid, "loc-1", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                activeTarget, " ", "loc-1", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                activeTarget, invalidTokenUid, " ", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                activeTarget, "tok-missing", "loc-1", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStartSession(
+                activeTarget, invalidTokenUid, "loc-1", "e1", "1", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> commandDispatchService.dispatchStopSession(
+                activeTarget, " ", "p1", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
     }
 
     @Test
@@ -214,8 +304,14 @@ class CpoOutboundOrchestrationIntegrationTest {
         String partyId = OcpiTestFixtures.uniquePartyId();
         registerPartner(partnerId, tenantId, "TR", partyId);
 
+        String pendingPartnerId = OcpiTestFixtures.uniqueId("cpo-push-pend");
+        OcpiTestFixtures.provisionPartnerTokenA(
+                credentialsService, pendingPartnerId, tenantId, "TR", OcpiTestFixtures.uniquePartyId());
+
         String driverRef = OcpiTestFixtures.uniqueId("drv-push");
         String rfidUid = OcpiTestFixtures.uniqueId("rfid-push");
+        String invalidRfidUid = OcpiTestFixtures.uniqueId("rfid-invalid");
+        String neverWhitelistUid = OcpiTestFixtures.uniqueId("rfid-never");
         String emaidUid = OcpiTestFixtures.uniqueId("emaid-push");
         String contractId = "TREVP" + OcpiTestFixtures.uniquePartyId() + "555";
 
@@ -229,6 +325,20 @@ class CpoOutboundOrchestrationIntegrationTest {
         tokenService.upsertToken(
                 tenantId,
                 driverRef,
+                new TokenDto("TR", "EVP", invalidRfidUid, "RFID", contractId,
+                        "TR-RFID-556", "EV_PNC", false, "ALLOWED", "tr", Instant.now()),
+                "corr-rfid-inv",
+                TRACEPARENT);
+        tokenService.upsertToken(
+                tenantId,
+                driverRef,
+                new TokenDto("TR", "EVP", neverWhitelistUid, "RFID", contractId,
+                        "TR-RFID-557", "EV_PNC", true, "NEVER", "tr", Instant.now()),
+                "corr-rfid-never",
+                TRACEPARENT);
+        tokenService.upsertToken(
+                tenantId,
+                driverRef,
                 new TokenDto("TR", "EVP", emaidUid, "EMAID", contractId,
                         null, "EV_PNC", true, "ALLOWED", "tr", Instant.now()),
                 "corr-emaid",
@@ -237,10 +347,28 @@ class CpoOutboundOrchestrationIntegrationTest {
         CpoEndpointTarget target = CpoEndpointTarget.of(
                 partnerId, "https://cpo.example/ocpi/2.2.1", "cpo-outbound-tok");
 
-        // 1. EMAID must never be pushed even before consent evaluation
+        // Partner and unknown token guardrails
+        assertThatThrownBy(() -> tokenPushService.pushTokenToPartner(
+                CpoEndpointTarget.of("cpo-missing", "https://cpo.example", "tok"), rfidUid, "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> tokenPushService.pushTokenToPartner(
+                CpoEndpointTarget.of(pendingPartnerId, "https://cpo.example", "tok"), rfidUid, "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> tokenPushService.pushTokenToPartner(target, "tok-missing", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+        assertThatThrownBy(() -> tokenPushService.pushTokenRevocation(target, "tok-missing", "c", TRACEPARENT))
+                .isInstanceOf(OcpiException.class);
+
+        // 1. EMAID, invalid, and whitelist=NEVER tokens must never be pushed
         CpoTokenPushService.TokenPushOutcome emaidOutcome = tokenPushService.pushTokenToPartner(
                 target, emaidUid, "corr-p1", TRACEPARENT);
         assertThat(emaidOutcome.status()).isEqualTo(CpoTokenPushService.PushStatus.SKIPPED_EMAID);
+        assertThat(emaidOutcome.wasPushed()).isFalse();
+
+        assertThat(tokenPushService.pushTokenToPartner(target, invalidRfidUid, "corr-p1b", TRACEPARENT).status())
+                .isEqualTo(CpoTokenPushService.PushStatus.SKIPPED_NON_PUSHABLE);
+        assertThat(tokenPushService.pushTokenToPartner(target, neverWhitelistUid, "corr-p1c", TRACEPARENT).status())
+                .isEqualTo(CpoTokenPushService.PushStatus.SKIPPED_NON_PUSHABLE);
         assertThat(outboundStub.pushedTokens).isEmpty();
 
         // 2. Without ROAMING_TOKEN_SYNC consent, RFID push is denied fail-closed (RC-GATE-001)
@@ -249,7 +377,23 @@ class CpoOutboundOrchestrationIntegrationTest {
         assertThat(deniedOutcome.status()).isEqualTo(CpoTokenPushService.PushStatus.DENIED_CONSENT);
         assertThat(outboundStub.pushedTokens).isEmpty();
 
-        // 3. Grant active consent -> single push and batch eligible push both deliver only RFID
+        // 2b. ConsentGate outage (exception or null decision) fails closed
+        CpoTokenPushService throwingGatePush = new CpoTokenPushService(
+                credentialRepository,
+                tokenService,
+                req -> {
+                    throw new IllegalStateException("PDP timeout");
+                },
+                outboundStub,
+                clock);
+        assertThat(throwingGatePush.pushTokenToPartner(target, rfidUid, "corr-err", TRACEPARENT).status())
+                .isEqualTo(CpoTokenPushService.PushStatus.DENIED_CONSENT);
+        CpoTokenPushService nullGatePush = new CpoTokenPushService(
+                credentialRepository, tokenService, req -> null, outboundStub, clock);
+        assertThat(nullGatePush.pushTokenToPartner(target, rfidUid, "corr-null", TRACEPARENT).status())
+                .isEqualTo(CpoTokenPushService.PushStatus.DENIED_CONSENT);
+
+        // 3. Grant active consent -> single push and batch eligible push both deliver only valid RFID
         consentSyncService.upsertGrant(
                 OcpiTestFixtures.uniqueId("grt-push"),
                 tenantId,

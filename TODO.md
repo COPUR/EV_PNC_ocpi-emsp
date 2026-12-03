@@ -6,5 +6,5 @@
   - `ev.consent.grant-changed.v1` -> `ConsentGrantSyncService`
   - `ev.pnc.contract-changed.v1` -> `TokenService.revokeByEmaid`
   - `ev.policy.policy-changed.v1` -> `ConsentGrantSyncService.upsertDriverPolicy`
-- [ ] Add outbound `RestClient` + Resilience4j adapter for CPO command dispatch and active token push.
+- [x] Add outbound `RestClient` + Resilience4j adapter for CPO command dispatch and active token push.
 - [ ] Run `EV_PNC_simulator` redelivery & failure kit (`X-07`) and virtual-thread pinning check (`X-10`).

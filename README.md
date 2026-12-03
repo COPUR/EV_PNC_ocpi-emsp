@@ -21,6 +21,9 @@ Built on **Java 26 + Spring Boot 4.1.2** (Gradle `9.8.2`, zero Kotlin per `ADR-0
 - **Consent & Policy Ports (`consent`):**
   - `ConsentGatePort` (`JdbcConsentGateAdapter`): **fail-closed** (`RC-GATE-001`, `RC-GATE-002`, `RC-GATE-003`) evaluation over the local `consent_grants` read model (missing, revoked, expired, unsafeguarded, stale > TTL, or unavailable yields `DENY`).
   - `PolicyHookPort` (`JdbcPolicyHookAdapter`): driver block, credit limit, and country allowlist checks.
+- **Outbound CPO Client (`outbound`):**
+  - `CpoOutboundPort` (`RestClientCpoOutboundAdapter`): virtual-thread-friendly Spring `RestClient` (`JdkClientHttpRequestFactory`) wrapped with per-partner Resilience4j `CircuitBreaker` and `Retry` (`ocpi.outbound.*`) for OCPI 2.2.1 `POST /commands/{START_SESSION,STOP_SESSION}` and `PUT`/`PATCH /tokens/{country_code}/{party_id}/{token_uid}`.
+  - `CpoCommandDispatchService` & `CpoTokenPushService`: orchestrate outbound command lifecycle correlation (`response_url`) and active token push / revocation propagation while enforcing `RC-GATE-001` consent and the non-pushable `EMAID` rule.
 - **OCPI 2.2.1 Modules (all routed via `RouterFunctions.route()`):**
   - `versions` (`GET /ocpi/versions`, `GET /ocpi/2.2.1`)
   - `credentials` (`GET/POST/PUT/DELETE /ocpi/2.2.1/credentials` for `TOKEN_A` -> `TOKEN_C` handshake, rotation, and revocation)

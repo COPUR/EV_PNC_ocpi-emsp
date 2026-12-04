@@ -10,5 +10,5 @@
 | ROA-006 | OCPI `commands` callbacks, `sessions` (`paymentId` keyed), and idempotent `cdrs` | Done | Implemented & verified |
 | ROA-007 | Kafka outbox relay scheduler + Avro serializer integration with `EV_PNC_ocpi-model` (`X-03`) | Next | Pending `ocpi-model` Avro artifacts |
 | ROA-008 | Kafka consumers for `ev.consent.grant-changed.v1`, `ev.pnc.contract-changed.v1`, `ev.policy.policy-changed.v1` | Next | Wire to `ConsentGrantSyncService` & `TokenService` |
-| ROA-009 | Outbound CPO HTTP client (`RestClient` + Resilience4j) for `START_SESSION`/`STOP_SESSION` & token push | Planned | Wave 2 |
+| ROA-009 | Outbound CPO HTTP client (`RestClient` + Resilience4j) for `START_SESSION`/`STOP_SESSION` & token push | Done | Implemented (`outbound` package + tests) |
 | ROA-010 | OCPI 2.3.0 additive compatibility layer & simulator redelivery kit (`X-07`) verification | Planned | Wave 2 |

@@ -126,6 +126,37 @@ public class CommandService {
         return new CommandDtos.CommandAckDto(normalizedResult, commandUid, normalizedResult);
     }
 
+    @Transactional
+    public CommandDtos.CommandRecord updateCommandStatus(
+            String commandUid,
+            String status,
+            String resultMessage) {
+        if (status == null || status.isBlank()) {
+            throw OcpiException.badRequest("Command status is required");
+        }
+        String normalizedStatus = status.trim().toUpperCase(Locale.ROOT);
+        String boundedMessage = resultMessage != null && resultMessage.length() > 255
+                ? resultMessage.substring(0, 255)
+                : resultMessage;
+        Instant now = clock.instant();
+        int updated = jdbcClient.sql("""
+                UPDATE commands
+                SET status = :status,
+                    result_message = :resultMessage,
+                    updated_at = :now
+                WHERE command_uid = :commandUid
+                """)
+                .param("status", normalizedStatus)
+                .param("resultMessage", boundedMessage)
+                .param("now", Timestamp.from(now))
+                .param("commandUid", commandUid)
+                .update();
+        if (updated == 0) {
+            throw OcpiException.notFound(OcpiStatusCode.CLIENT_ERROR, "Unknown command " + commandUid);
+        }
+        return getByUid(commandUid);
+    }
+
     public CommandDtos.CommandRecord getCommand(PartnerContext partner, String commandUid) {
         CommandDtos.CommandRecord record = getByUid(commandUid);
         if (!record.partnerId().equals(partner.partnerId())) {
